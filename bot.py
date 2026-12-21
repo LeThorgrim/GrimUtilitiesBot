@@ -227,6 +227,12 @@ def strip_reply_prefix(content: str) -> str:
     return "\n".join(lines[i:])
 
 
+def neutralize_mass_mentions(text: str) -> str:
+    """Break @everyone/@here with a zero-width space: same look, but Discord no longer treats
+    them as mentions. <@id> mentions are left untouched."""
+    return re.sub(r"@(everyone|here)", "@\u200b\\1", text)
+
+
 def spoiler_left_open(text: str) -> bool:
     """True if a || spoiler is still open at the end of text.
     Ignores escaped pipes (\\||) and pipes inside `inline code`, which Discord doesn't treat as spoilers."""
@@ -310,6 +316,11 @@ async def build_reply_prefix(msg: discord.Message) -> str:
             preview = "*[spoiler attachment]*"
         else:
             preview = "*[attachment/embed]*"
+
+    # The quoted message may contain @everyone/@here: it must never ping again from the preview,
+    # even when the person replying has the Mention Everyone permission.
+    author_label = neutralize_mass_mentions(author_label)
+    preview = neutralize_mass_mentions(preview)
 
     # "-# " renders as small subtext in Discord; <@id> renders as a clickable mention
     return f"-# ↱ Replying to {author_label}: {preview} • [Jump to message]({replied.jump_url})\n-# ───────────────────\n"
@@ -1150,18 +1161,21 @@ async def gu_limit(
 
 
 def allowed_mentions_for(msg: discord.Message) -> discord.AllowedMentions:
-    """Build an AllowedMentions mirroring what the author could actually have pinged:
-      - user mentions: only the users the author mentioned in their OWN text (our reply-prefix
-        <@id> isn't in msg.mentions, so a reply still shows the label without pinging);
-      - @everyone/@here: only with the Mention Everyone permission in this channel;
+    """Build an AllowedMentions mirroring what the author could actually have pinged. Nothing in
+    the reply preview (label or quoted text) pings unless the author repeats it in their OWN text:
+      - user mentions: only the users written in the author's text. msg.mentions alone isn't enough:
+        for a reply, Discord also adds the replied-to author to it when the reply ping is on;
+      - @everyone/@here: only if the author's OWN text pings it (not the quoted reply preview)
+        and they have the Mention Everyone permission in this channel;
       - role mentions: all mentioned roles if they have Mention Everyone, otherwise only the
         mentioned roles that are themselves mentionable — exactly Discord's own rule."""
     perms = msg.channel.permissions_for(msg.author)
     can_mention_everyone = perms.mention_everyone
     roles = msg.role_mentions if can_mention_everyone else [r for r in msg.role_mentions if r.mentionable]
+    own_user_ids = set(msg.raw_mentions)  # ids parsed from the author's text only
     return discord.AllowedMentions(
-        everyone=can_mention_everyone,
-        users=msg.mentions,
+        everyone=can_mention_everyone and msg.mention_everyone,
+        users=[u for u in msg.mentions if u.id in own_user_ids],
         roles=roles,
         replied_user=False,
     )
