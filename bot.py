@@ -280,25 +280,28 @@ async def get_webhook(channel: discord.abc.GuildChannel) -> discord.Webhook:
     return hook
 
 
-async def build_reply_prefix(msg: discord.Message) -> str:
-    """Return a small subtext preview line if msg is a reply, else an empty string."""
+async def build_reply_prefix(msg: discord.Message) -> tuple[str, int | None]:
+    """Return (prefix, ping_id): a small subtext preview line if msg is a reply (else an empty string),
+    and the id of the "Replying to X" person to ping (None if nobody should be pinged)."""
     if not msg.reference or not msg.reference.message_id:
-        return ""
+        return "", None
 
     try:
         replied = msg.reference.resolved
         if replied is None:
             replied = await msg.channel.fetch_message(msg.reference.message_id)
     except (discord.NotFound, discord.HTTPException):
-        return "-# ↱ *Replying to a deleted message*\n\n"
+        return "-# ↱ *Replying to a deleted message*\n\n", None
 
     if isinstance(replied, discord.DeletedReferencedMessage):
-        return "-# ↱ *Replying to a deleted message*\n\n"
+        return "-# ↱ *Replying to a deleted message*\n\n", None
 
     # Webhook messages: the "author" is the webhook, not the real person.
     # Look up the real author we remembered; otherwise fall back to a plain name (no ping).
     if replied.webhook_id is not None:
         real_author_id = proxy_authors.get(replied.id)
+        # Discord doesn't know the real author, so the sender's reply ping choice can't be read: always ping
+        ping_id = real_author_id
         if real_author_id:
             author_label = f"<@{real_author_id}>"
         else:
@@ -306,7 +309,12 @@ async def build_reply_prefix(msg: discord.Message) -> str:
         raw_content = strip_reply_prefix(replied.content)
     else:
         author_label = f"<@{replied.author.id}>"
+        # Discord adds the replied-to author to msg.mentions only when the reply ping is on
+        ping_id = replied.author.id if any(u.id == replied.author.id for u in msg.mentions) else None
         raw_content = replied.content
+
+    if ping_id == msg.author.id:
+        ping_id = None  # replying to yourself doesn't ping you
 
     preview = raw_content.replace("\n", " ").strip()
     preview = LINK_PATTERN.sub("<URL>", preview)
@@ -323,7 +331,7 @@ async def build_reply_prefix(msg: discord.Message) -> str:
     preview = neutralize_mass_mentions(preview)
 
     # "-# " renders as small subtext in Discord; <@id> renders as a clickable mention
-    return f"-# ↱ Replying to {author_label}: {preview} • [Jump to message]({replied.jump_url})\n-# ───────────────────\n"
+    return f"-# ↱ Replying to {author_label}: {preview} • [Jump to message]({replied.jump_url})\n-# ───────────────────\n", ping_id
 
 
 @client.event
@@ -1160,11 +1168,11 @@ async def gu_limit(
     )
 
 
-def allowed_mentions_for(msg: discord.Message) -> discord.AllowedMentions:
-    """Build an AllowedMentions mirroring what the author could actually have pinged. Nothing in
-    the reply preview (label or quoted text) pings unless the author repeats it in their OWN text:
-      - user mentions: only the users written in the author's text. msg.mentions alone isn't enough:
-        for a reply, Discord also adds the replied-to author to it when the reply ping is on;
+def allowed_mentions_for(msg: discord.Message, reply_ping_id: int | None = None) -> discord.AllowedMentions:
+    """Build an AllowedMentions mirroring what the author could actually have pinged. Mentions in
+    the quoted text of a reply never ping unless the author repeats them in their OWN text:
+      - user mentions: the users written in the author's text, plus the "Replying to X" person
+        (reply_ping_id, given by build_reply_prefix);
       - @everyone/@here: only if the author's OWN text pings it (not the quoted reply preview)
         and they have the Mention Everyone permission in this channel;
       - role mentions: all mentioned roles if they have Mention Everyone, otherwise only the
@@ -1172,10 +1180,13 @@ def allowed_mentions_for(msg: discord.Message) -> discord.AllowedMentions:
     perms = msg.channel.permissions_for(msg.author)
     can_mention_everyone = perms.mention_everyone
     roles = msg.role_mentions if can_mention_everyone else [r for r in msg.role_mentions if r.mentionable]
-    own_user_ids = set(msg.raw_mentions)  # ids parsed from the author's text only
+    mentioned_ids = {u.id for u in msg.mentions}
+    user_ids = {i for i in msg.raw_mentions if i in mentioned_ids}  # raw_mentions: author's text only
+    if reply_ping_id is not None:
+        user_ids.add(reply_ping_id)
     return discord.AllowedMentions(
         everyone=can_mention_everyone and msg.mention_everyone,
-        users=[u for u in msg.mentions if u.id in own_user_ids],
+        users=[discord.Object(id=i) for i in user_ids],
         roles=roles,
         replied_user=False,
     )
@@ -1228,10 +1239,6 @@ async def on_message(msg: discord.Message):
     # Computed on the ORIGINAL channel (thread included) before we swap to the parent below.
     can_embed = msg.channel.permissions_for(msg.author).embed_links
 
-    # Mirror the author's real mention rights, so the repost pings exactly what their own
-    # message would have. Computed on the ORIGINAL channel, before the thread->parent swap.
-    allowed_mentions = allowed_mentions_for(msg)
-
     channel = msg.channel
     thread = discord.utils.MISSING
     if isinstance(channel, discord.Thread):  # webhooks belong to the parent channel
@@ -1244,7 +1251,9 @@ async def on_message(msg: discord.Message):
         print(f"Failed to get/create webhook in #{channel}: {e}")
         return
 
-    reply_prefix = await build_reply_prefix(msg)
+    reply_prefix, reply_ping_id = await build_reply_prefix(msg)
+    # Mirror the author's real mention rights (based on msg.channel, the ORIGINAL channel or thread)
+    allowed_mentions = allowed_mentions_for(msg, reply_ping_id)
     content = reply_prefix + msg.content
     # to_file() defaults to spoiler=False and strips the SPOILER_ prefix: keep the original state
     files = [await a.to_file(spoiler=a.is_spoiler()) for a in msg.attachments]
